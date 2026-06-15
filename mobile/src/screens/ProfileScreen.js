@@ -18,7 +18,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { colors, spacing, radii } from '../constants/theme';
 import { useLocale } from '../context/LocaleContext';
 import { useAuth } from '../context/AuthContext';
-import { api, postFormData } from '../services/api';
+import { api, buildUploadFile, postFormData } from '../services/api';
 import { mediaUrl } from '../utils/mediaUrl';
 import { useRouter } from 'expo-router';
 
@@ -81,13 +81,10 @@ export function ProfileScreen() {
     });
     if (res.canceled || !res.assets?.[0]) return;
     const asset = res.assets[0];
+    const file = buildUploadFile(asset, 'avatar.jpg');
+    if (!file) return;
     const data = new FormData();
-    const ext = asset.uri.split('.').pop() || 'jpg';
-    data.append('avatar', {
-      uri: asset.uri,
-      name: `avatar.${ext}`,
-      type: asset.mimeType || 'image/jpeg',
-    });
+    data.append('avatar', file);
     try {
       await postFormData('/api/users/upload-avatar', data);
       await refreshMe();

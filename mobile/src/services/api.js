@@ -116,20 +116,91 @@ export function getBaseUrl() {
 }
 
 /**
- * Multipart uploads in React Native + axios often fail with "Network Error" unless
- * FormData is passed through without axios setting Content-Type (boundary is required).
+ * Build a React Native FormData file part ({ uri, name, type }).
  */
-export function postFormData(url, formData, config = {}) {
-  return api.post(url, formData, {
-    ...config,
-    timeout: config.timeout ?? 60000,
-    transformRequest: (data, headers) => {
-      if (typeof FormData !== 'undefined' && data instanceof FormData) {
-        delete headers['Content-Type'];
+export function buildUploadFile(asset, fallbackName = 'upload.jpg') {
+  const uri = asset?.uri;
+  if (!uri) return null;
+
+  const normalizedUri =
+    Platform.OS === 'android' && !uri.startsWith('file://') && !uri.startsWith('content://')
+      ? `file://${uri}`
+      : uri;
+
+  const nameFromPicker = asset.fileName || asset.filename;
+  const extFromName = nameFromPicker ? String(nameFromPicker).split('.').pop() : null;
+  const extFromUri = String(uri).split('/').pop()?.split('.').pop()?.split('?')[0];
+  const ext = (extFromName || extFromUri || 'jpg').replace(/[^a-zA-Z0-9]/g, '') || 'jpg';
+  const baseName = fallbackName.includes('.') ? fallbackName.replace(/\.[^.]+$/, '') : fallbackName;
+  const name = nameFromPicker || `${baseName}.${ext}`;
+  const type = asset.mimeType || (ext.toLowerCase() === 'png' ? 'image/png' : 'image/jpeg');
+
+  return { uri: normalizedUri, name, type };
+}
+
+/**
+ * Multipart upload via fetch — axios on React Native often throws "Network Error" for FormData.
+ */
+export async function postFormData(url, formData, config = {}) {
+  const token = await AsyncStorage.getItem(STORAGE_KEY);
+  const headers = {
+    Accept: 'application/json',
+    ...(config.headers || {}),
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const timeoutMs = config.timeout ?? 120000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(`${baseURL}${url}`, {
+      method: config.method || 'POST',
+      headers,
+      body: formData,
+      signal: controller.signal,
+    });
+
+    const text = await response.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { error: text };
       }
-      return data;
-    },
-  });
+    }
+
+    if (!response.ok) {
+      const message =
+        data?.error ||
+        data?.errors?.[0]?.msg ||
+        `Upload failed (${response.status})`;
+      const err = new Error(message);
+      err.response = { status: response.status, data };
+      throw err;
+    }
+
+    return { data, status: response.status, headers: response.headers };
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error('Upload timed out. Try a smaller photo or check your connection.');
+      timeoutErr.code = 'ECONNABORTED';
+      throw timeoutErr;
+    }
+    if (!err.response && /network request failed/i.test(String(err.message))) {
+      const networkErr = new Error(
+        'Network Error — could not upload the image. Check internet connection and try again.'
+      );
+      networkErr.cause = err;
+      throw networkErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 if (__DEV__) {

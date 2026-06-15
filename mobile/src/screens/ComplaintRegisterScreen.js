@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -10,14 +10,23 @@ import {
   ImageBackground,
   TextInput,
   Linking,
+  AppState,
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Bell, Camera, MapPin, Menu, Send, Headphones, BadgeCheck } from 'lucide-react-native';
 import { colors, spacing, radii } from '../constants/theme';
 import { useLocale } from '../context/LocaleContext';
-import { api, postFormData } from '../services/api';
+import { api, buildUploadFile, postFormData } from '../services/api';
+import * as FileSystem from 'expo-file-system/legacy';
 import { useRouter } from 'expo-router';
+import {
+  clearComplaintDraft,
+  loadComplaintDraft,
+  markRestoreComplaintRegister,
+  saveComplaintDraft,
+} from '../utils/complaintDraft';
+import { persistPickedAsset, recoverPendingImagePickerAsset } from '../utils/imagePickerRecovery';
 
 const MAP_BG =
   'https://lh3.googleusercontent.com/aida-public/AB6AXuD1tKFizunZRTh_kPD4wlIQ2CotCOt1c1U5lQZx9oO3psC59lWDcOnRU6UH0t3RnkRkcysgCjQ8fmVUmuhNCBiWTXBi_AYIT9kEhEBwPx6FQcQKI721bs5PLLoi05zOHcJSBz5AYYgOzM6TTk_RVtxMe7S_sdFCkKuNjv6x9JycCOjl7Hb5OYcuRi6xieMCnQy1fZFuhUOujVRLk5L8-WbfSxYqeBFslRWdlhC2VohQtGN-MMvqLu5Gat4lEOjhY_bb9pZxjw9UZWDA';
@@ -31,6 +40,75 @@ export function ComplaintRegisterScreen() {
   const [image, setImage] = useState(null);
   const [loading, setLoading] = useState(false);
 
+  const snapshotDraft = useCallback(
+    async (nextImage = image) => {
+      await saveComplaintDraft({
+        title,
+        description,
+        location,
+        imageUri: nextImage?.uri || null,
+        imageMime: nextImage?.mimeType || null,
+        fileName: nextImage?.fileName || nextImage?.filename || null,
+      });
+    },
+    [title, description, location, image]
+  );
+
+  const applyPickedImage = useCallback(
+    async (asset) => {
+      const persisted = await persistPickedAsset(asset);
+      if (!persisted?.uri) return;
+      setImage(persisted);
+      await snapshotDraft(persisted);
+    },
+    [snapshotDraft]
+  );
+
+  const draftHydrated = useRef(false);
+
+  const recoverPendingPhoto = useCallback(async () => {
+    const pendingAsset = await recoverPendingImagePickerAsset();
+    if (pendingAsset) {
+      setImage(pendingAsset);
+      await snapshotDraft(pendingAsset);
+    }
+  }, [snapshotDraft]);
+
+  useEffect(() => {
+    if (draftHydrated.current) return;
+    draftHydrated.current = true;
+    (async () => {
+      const draft = await loadComplaintDraft();
+      if (draft) {
+        if (draft.title) setTitle(draft.title);
+        if (draft.description) setDescription(draft.description);
+        if (draft.location) setLocation(draft.location);
+        if (draft.imageUri) {
+          setImage({
+            uri: draft.imageUri,
+            mimeType: draft.imageMime || undefined,
+            fileName: draft.fileName || undefined,
+          });
+        }
+      }
+      await recoverPendingPhoto();
+    })();
+  }, [recoverPendingPhoto]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        recoverPendingPhoto();
+      }
+    });
+    return () => sub.remove();
+  }, [recoverPendingPhoto]);
+
+  const prepareForPicker = async () => {
+    await markRestoreComplaintRegister();
+    await snapshotDraft();
+  };
+
   const pickFromGallery = async () => {
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -41,12 +119,14 @@ export function ComplaintRegisterScreen() {
         ]);
         return;
       }
+      await prepareForPicker();
       const res = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
-        quality: 0.7,
+        mediaTypes: ['images'],
+        quality: 0.6,
+        exif: false,
       });
       if (!res.canceled && res.assets?.[0]?.uri) {
-        setImage(res.assets[0]);
+        await applyPickedImage(res.assets[0]);
       }
     } catch (e) {
       Alert.alert(t('error'), e?.message || t('somethingWentWrong'));
@@ -63,25 +143,18 @@ export function ComplaintRegisterScreen() {
         ]);
         return;
       }
+      await prepareForPicker();
       const res = await ImagePicker.launchCameraAsync({
-        quality: 0.7,
+        mediaTypes: ['images'],
+        quality: 0.6,
+        exif: false,
       });
       if (!res.canceled && res.assets?.[0]?.uri) {
-        setImage(res.assets[0]);
+        await applyPickedImage(res.assets[0]);
       }
     } catch (e) {
       Alert.alert(t('error'), e?.message || t('somethingWentWrong'));
     }
-  };
-
-  const imageFile = () => {
-    if (!image?.uri) return null;
-    const nameFromPicker = image.fileName || image.filename;
-    const extFromName = nameFromPicker ? String(nameFromPicker).split('.').pop() : null;
-    const extFromUri = String(image.uri).split('.').pop();
-    const ext = (extFromName || extFromUri || 'jpg').replace(/[^a-zA-Z0-9]/g, '') || 'jpg';
-    const type = image.mimeType || (ext.toLowerCase() === 'png' ? 'image/png' : 'image/jpeg');
-    return { uri: image.uri, name: nameFromPicker || `complaint.${ext}`, type };
   };
 
   const submit = async () => {
@@ -96,8 +169,13 @@ export function ComplaintRegisterScreen() {
         description,
         location_text: location,
       };
-      const file = imageFile();
+      const file = buildUploadFile(image, 'complaint.jpg');
       if (file) {
+        const info = await FileSystem.getInfoAsync(file.uri);
+        if (!info.exists) {
+          Alert.alert(t('error'), 'Photo file is missing. Please pick the image again.');
+          return;
+        }
         const form = new FormData();
         Object.entries(payload).forEach(([key, value]) => {
           if (value != null && value !== '') form.append(key, String(value));
@@ -107,6 +185,7 @@ export function ComplaintRegisterScreen() {
       } else {
         await api.post('/api/complaints', payload);
       }
+      await clearComplaintDraft();
       router.replace('/(tabs)/complaints');
     } catch (e) {
       const msg =
@@ -182,7 +261,12 @@ export function ComplaintRegisterScreen() {
               <View style={{ gap: 10 }}>
                 <Pressable onPress={pickFromGallery} style={({ pressed }) => [styles.uploadBox, pressed ? styles.pressed : null]}>
                 {image?.uri ? (
-                  <Image source={{ uri: image.uri }} style={styles.uploadPreview} />
+                  <Image
+                    source={{ uri: image.uri }}
+                    style={styles.uploadPreview}
+                    resizeMode="cover"
+                    onError={() => setImage(null)}
+                  />
                 ) : (
                   <View style={styles.uploadEmpty}>
                     <Camera size={34} color="#FF8C00" />

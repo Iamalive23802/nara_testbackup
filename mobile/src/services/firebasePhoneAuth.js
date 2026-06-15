@@ -1,4 +1,5 @@
 import Constants from 'expo-constants';
+import { Platform } from 'react-native';
 import { formatFirebasePhoneOtpSendError } from '../utils/firebasePhoneOtpErrors';
 
 let authModule = null;
@@ -31,18 +32,34 @@ export function isFirebaseOnlyOtpMode() {
   return getOtpMode() === 'firebase';
 }
 
-/** Dev-only: skip Play Integrity when google-services.json has no oauth_client yet. */
-function applyFirebaseAuthTestSettings() {
-  if (!authModule) return;
-  const disable =
+function isAppVerificationDisabledForTesting() {
+  const fromExtra = Constants.expoConfig?.extra?.firebaseDisableAppVerification;
+  if (fromExtra === true) return true;
+  if (fromExtra === false) return false;
+  return (
     process.env.EXPO_PUBLIC_FIREBASE_DISABLE_APP_VERIFICATION === '1' ||
-    process.env.EXPO_PUBLIC_FIREBASE_DISABLE_APP_VERIFICATION === 'true';
-  if (disable) {
-    authModule().settings.appVerificationDisabledForTesting = true;
-  }
+    process.env.EXPO_PUBLIC_FIREBASE_DISABLE_APP_VERIFICATION === 'true'
+  );
 }
 
-applyFirebaseAuthTestSettings();
+function shouldForceRecaptchaFlow() {
+  if (Platform.OS !== 'android') return false;
+  if (isAppVerificationDisabledForTesting()) return false;
+  const fromExtra = Constants.expoConfig?.extra?.firebaseForceRecaptcha;
+  if (fromExtra === false) return false;
+  if (fromExtra === true) return true;
+  return process.env.EXPO_PUBLIC_FIREBASE_FORCE_RECAPTCHA !== '0';
+}
+
+/** Configure Firebase Phone Auth for sideload APKs (reCAPTCHA) vs test numbers. */
+function applyFirebaseAuthSettings() {
+  if (!authModule) return;
+  authModule().settings.appVerificationDisabledForTesting = isAppVerificationDisabledForTesting();
+  // Sideload APKs fail Play Integrity; force web reCAPTCHA (works with real phone numbers).
+  if (shouldForceRecaptchaFlow()) {
+    authModule().settings.forceRecaptchaFlowForTesting = true;
+  }
+}
 
 /** True when Firebase Phone Auth can run (config on + native module present). */
 export function isFirebasePhoneAuthAvailable() {
@@ -85,11 +102,9 @@ function mapFirebasePhoneError(err) {
   const code = err?.code || '';
   if (code === 'auth/missing-client-identifier') {
     return formatFirebasePhoneOtpSendError(
-      'Firebase cannot verify this app (Play Integrity / reCAPTCHA failed). ' +
-        'In Firebase Console → Project settings → Android app: add BOTH SHA-1 and SHA-256 ' +
-        '(run: bash scripts/print-android-sha.sh), enable Phone sign-in, re-download google-services.json, ' +
-        'then: npx expo prebuild --platform android --clean && npm run build:apk. ' +
-        'For sideload testing only, set EXPO_PUBLIC_FIREBASE_DISABLE_APP_VERIFICATION=1 and use Firebase test phone numbers.'
+      'Firebase could not verify this app. Rebuild the latest APK, ensure SHA-1 and SHA-256 are in Firebase, ' +
+        'or configure server SMS (MSG91/Fast2SMS) for OTP fallback. ' +
+        'Installing from Play Store internal testing also fixes sideload verification issues.'
     );
   }
   if (code === 'auth/app-not-authorized') {
@@ -108,6 +123,7 @@ function mapFirebasePhoneError(err) {
 
 export async function sendFirebasePhoneOtp(mobile10) {
   assertFirebaseOtpAvailable();
+  applyFirebaseAuthSettings();
   const phone = toE164IndianMobile(mobile10);
   try {
     return await authModule().signInWithPhoneNumber(phone);

@@ -13,6 +13,20 @@ set -e
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
+# Expo config + Metro bundle read thousands of files; NODE_ENV avoids extra .env churn.
+export NODE_ENV="${NODE_ENV:-production}"
+
+# Finder sometimes leaves a trailing space on "src " — Metro imports expect exactly "src/".
+if [ -d "src " ] && [ ! -e "src" ]; then
+  echo "Fixing folder name: 'src ' -> 'src' (trailing space breaks imports)..."
+  mv "src " src
+fi
+if [ ! -f "src/screens/LanguageLoginScreen.js" ]; then
+  echo "Error: mobile/src/screens/ not found." >&2
+  echo "Ensure the source folder is named exactly 'src' (no trailing space)." >&2
+  exit 1
+fi
+
 # Check for Java (required for Gradle)
 if ! command -v java &>/dev/null; then
   echo "Error: Java is not installed. Android build requires a Java Runtime." >&2
@@ -83,12 +97,22 @@ if [ "${EXPO_PUBLIC_OTP_MODE:-firebase}" = "firebase" ]; then
 fi
 echo "Using single ABI (arm64-v8a) to reduce memory use during Hermes compile."
 
-# Autolinking stores absolute paths to node_modules. If the project folder was moved or
-# renamed, a stale cache makes Gradle point at missing dirs -> "No matching variant" /
-# "No variants exist" for react-native-* libraries.
-echo "Clearing Android autolinking / CMake caches that embed absolute paths..."
-rm -rf "$PROJECT_ROOT/android/build/generated/autolinking"
-rm -rf "$PROJECT_ROOT/android/app/.cxx"
+# Kill leftover Metro/Gradle from interrupted builds (compete for RAM on 8 GB Macs).
+pkill -9 -f "export:embed" 2>/dev/null || true
+pkill -9 -f "GradleDaemon" 2>/dev/null || true
+sleep 1
+
+export CI=1
+export METRO_MAX_WORKERS=1
+export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=2048}"
+
+# Autolinking stores absolute paths to node_modules. Only clear when doing a full clean
+# or after moving/renaming the project folder.
+if [ "${CLEAN_BUILD:-0}" = "1" ]; then
+  echo "Clearing Android autolinking / CMake caches..."
+  rm -rf "$PROJECT_ROOT/android/build/generated/autolinking"
+  rm -rf "$PROJECT_ROOT/android/app/.cxx"
+fi
 
 # Ensure native project has the latest Firebase config (oauth_client + certificate_hash).
 mkdir -p android/app
@@ -99,12 +123,42 @@ if ! grep -q certificate_hash android/app/google-services.json 2>/dev/null; then
   exit 1
 fi
 
+BUNDLE_DIR="$PROJECT_ROOT/android/app/build/generated/assets/createBundleReleaseJsAndAssets"
+RES_DIR="$PROJECT_ROOT/android/app/build/generated/res/createBundleReleaseJsAndAssets"
+BUNDLE_FILE="$BUNDLE_DIR/index.android.bundle"
+
+if [ "${CLEAN_BUILD:-0}" = "1" ]; then
+  echo "CLEAN_BUILD=1: full clean..."
+  rm -rf "$BUNDLE_DIR" "$RES_DIR"
+  (cd android && ./gradlew :app:clean)
+fi
+
+if [ ! -f "$BUNDLE_FILE" ]; then
+  echo "Step 1/2: Bundling JavaScript (standalone — no Gradle, no --reset-cache)..."
+  mkdir -p "$BUNDLE_DIR" "$RES_DIR"
+  cd "$PROJECT_ROOT"
+  ENTRY_FILE=$(node -e "require('expo/scripts/resolveAppEntry')" "$PROJECT_ROOT" android absolute)
+  CLI_FILE=$(node --print "require.resolve('@expo/cli', { paths: [require.resolve('expo/package.json')] })")
+  node "$CLI_FILE" export:embed \
+    --platform android \
+    --dev false \
+    --entry-file "$ENTRY_FILE" \
+    --bundle-output "$BUNDLE_FILE" \
+    --assets-dest "$RES_DIR" \
+    --minify false
+  echo "JS bundle complete."
+else
+  echo "Step 1/2: Reusing existing JS bundle at $BUNDLE_FILE"
+fi
+
 cd android
-./gradlew --stop 2>/dev/null || true
-# Metro-copied drawables under app/build/generated can go stale; clean app module so image requires rebundle.
-echo "Cleaning :app outputs so bundled assets (e.g. require('*.png')) match current files..."
-./gradlew :app:clean
-./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a
+
+echo "Step 2/2: Assembling release APK (skipping Gradle re-bundle)..."
+./gradlew assembleRelease \
+  -PreactNativeArchitectures=arm64-v8a \
+  --no-parallel \
+  --max-workers=2 \
+  -x :app:createBundleReleaseJsAndAssets
 cd "$PROJECT_ROOT"
 
 APK_PATH="$PROJECT_ROOT/android/app/build/outputs/apk/release/app-release.apk"

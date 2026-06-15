@@ -1,5 +1,12 @@
 import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import { AppState } from 'react-native';
 import { api, getStoredToken, setStoredToken } from '../services/api';
+
+function isAuthRejected(err) {
+  const status = err?.response?.status;
+  const message = String(err?.response?.data?.error || '');
+  return status === 401 && /invalid|expired|missing/i.test(message);
+}
 
 const AuthContext = createContext(null);
 
@@ -17,22 +24,46 @@ export function AuthProvider({ children }) {
   }, []);
 
   React.useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
         const stored = await getStoredToken();
-        if (stored) {
-          setToken(stored);
+        if (!stored) return;
+        if (!cancelled) setToken(stored);
+        try {
           await loadMe(stored);
+        } catch (err) {
+          // Camera / gallery can restart the app; do not log out on transient network errors.
+          if (isAuthRejected(err)) {
+            await setStoredToken(null);
+            if (!cancelled) {
+              setToken(null);
+              setUser(null);
+            }
+          }
         }
-      } catch {
-        await setStoredToken(null);
-        setToken(null);
-        setUser(null);
       } finally {
-        setBooting(false);
+        if (!cancelled) setBooting(false);
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [loadMe]);
+
+  React.useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active' || booting || !token || user) return;
+      loadMe(token).catch((err) => {
+        if (isAuthRejected(err)) {
+          setStoredToken(null);
+          setToken(null);
+          setUser(null);
+        }
+      });
+    });
+    return () => sub.remove();
+  }, [booting, token, user, loadMe]);
 
   const applySession = useCallback(async (newToken, nextUser) => {
     await setStoredToken(newToken);
